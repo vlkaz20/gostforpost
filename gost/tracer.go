@@ -3,131 +3,115 @@ package gost
 import (
 	"context"
 	"errors"
-	"log"
 	"os"
-	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-type ctxKey int
-
-const (
-	startKey ctxKey = iota
-	sqlKey
-)
-
+// TracerOptions controls what the tracer records.
 type TracerOptions struct {
-	SlowMs    float64
-	LogText   bool
-	LogErrors bool
+	// LogText stores the SQL text (truncated to 2000 bytes) and the full
+	// server error message. When false (default) only the SQL hash is stored
+	// and error messages are stripped of data values.
+	LogText bool
 }
 
+// TracerOptionsFromEnv reads GOST_LOG_TEXT=1.
 func TracerOptionsFromEnv() TracerOptions {
-	opts := TracerOptions{SlowMs: 100, LogErrors: true}
-	if v := os.Getenv("GOST_SLOW_MS"); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
-			opts.SlowMs = f
-		}
-	}
-	if os.Getenv("GOST_LOG_TEXT") == "1" {
-		opts.LogText = true
-	}
-	if os.Getenv("GOST_LOG_ERRORS") == "0" {
-		opts.LogErrors = false
-	}
-	return opts
+	return TracerOptions{LogText: os.Getenv("GOST_LOG_TEXT") == "1"}
 }
 
+// Tracer is a pgx.QueryTracer that records every completed statement.
+// Attach it to ConnConfig.Tracer of the application pool.
 type Tracer struct {
-	store     *Store
-	slowMs    float64
-	logText   bool
-	logErrors bool
+	store   *Store
+	logText bool
 }
+
+var _ pgx.QueryTracer = (*Tracer)(nil)
 
 func NewTracer(store *Store, opts TracerOptions) *Tracer {
-	return &Tracer{
-		store:     store,
-		slowMs:    opts.SlowMs,
-		logText:   opts.LogText,
-		logErrors: opts.LogErrors,
-	}
+	return &Tracer{store: store, logText: opts.LogText}
 }
 
-func (t *Tracer) shouldLog(status string, durationMs float64) bool {
-	// GoST records every completed query. SlowMs and LogErrors are kept in
-	// TracerOptions for source compatibility with earlier releases.
-	return true
+type ctxKey struct{}
+
+type traceState struct {
+	start time.Time
+	sql   string
 }
 
 func (t *Tracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
-	ctx = context.WithValue(ctx, startKey, time.Now())
-	ctx = context.WithValue(ctx, sqlKey, d.SQL)
-	return ctx
+	return context.WithValue(ctx, ctxKey{}, &traceState{start: time.Now(), sql: d.SQL})
 }
 
 func (t *Tracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, d pgx.TraceQueryEndData) {
-	start, _ := ctx.Value(startKey).(time.Time)
-	sql, _ := ctx.Value(sqlKey).(string)
-	if start.IsZero() {
+	st, _ := ctx.Value(ctxKey{}).(*traceState)
+	if st == nil {
 		return
 	}
-	durationMs := float64(time.Since(start).Microseconds()) / 1000.0
-
-	status := StatusOK
-	var sqlstate, errMsg string
-	if d.Err != nil {
-		status = StatusError
-		var pgErr *pgconn.PgError
-		if errors.As(d.Err, &pgErr) {
-			sqlstate = pgErr.Code
-			errMsg = truncate(pgErr.Message, 500)
-		} else {
-			errMsg = truncate(d.Err.Error(), 500)
-		}
+	pgc := conn.PgConn()
+	// session_authorization is reported by the server on connect, so it is
+	// available without conn.Config(), which deep-copies the config on every call.
+	user := pgc.ParameterStatus("session_authorization")
+	if user == "" {
+		user = conn.Config().User
 	}
-
-	if !t.shouldLog(status, durationMs) {
-		return
-	}
-
-	var queryText *string
-	if t.logText {
-		s := truncate(sql, 2000)
-		queryText = &s
-	}
-
-	rec := Record{
-		QueryHash:       MaskHash(sql),
-		QueryText:       queryText,
-		UserName:        conn.Config().User,
-		ApplicationName: conn.PgConn().ParameterStatus("application_name"),
-		SessionPID:      int32(conn.PgConn().PID()),
-		StartedAt:       start,
-		DurationMs:      durationMs,
-		RowsAffected:    d.CommandTag.RowsAffected(),
-		Status:          status,
-		SQLState:        sqlstate,
-		ErrorMessage:    errMsg,
-	}
-
-	// The caller's ctx may be cancelled (statement_timeout, shutdown);
-	// log on a fresh context so the record survives.
-	bg, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := t.store.Insert(bg, rec); err != nil {
-		// Never hide a failed log write: the application query has already
-		// completed, so report the logging failure without changing its result.
-		log.Printf("gost: failed to write query log: %v", err)
-	}
+	rec := buildRecord(st, time.Now(), d.CommandTag, d.Err,
+		user, pgc.ParameterStatus("application_name"), int32(pgc.PID()), t.logText)
+	t.store.Write(rec) // never blocks; drops (and counts) when the queue is full
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+func buildRecord(st *traceState, end time.Time, tag pgconn.CommandTag, qerr error,
+	user, app string, pid int32, logText bool) Record {
+
+	rec := Record{
+		QueryHash:       MaskHash(st.sql),
+		UserName:        user,
+		ApplicationName: app,
+		SessionPID:      pid,
+		StartedAt:       st.start,
+		DurationMs:      float64(end.Sub(st.start).Microseconds()) / 1000.0,
+		Status:          StatusOK,
 	}
-	return s[:n]
+	if logText {
+		s := truncate(st.sql, 2000)
+		rec.QueryText = &s
+	}
+
+	if qerr != nil {
+		rec.Status = StatusError
+		msg, state := qerr.Error(), ""
+		var pgErr *pgconn.PgError
+		if errors.As(qerr, &pgErr) {
+			msg, state = pgErr.Message, pgErr.Code
+		}
+		rec.SQLState = state
+		if !logText {
+			msg = sanitizeErrorMessage(msg, state)
+		}
+		rec.ErrorMessage = truncate(msg, 500)
+		return rec
+	}
+
+	if hasRowCount(tag) {
+		n := tag.RowsAffected()
+		rec.RowsAffected = &n
+	}
+	return rec
+}
+
+// hasRowCount reports whether the command tag carries a meaningful row count
+// (DDL and utility commands report 0, which would pollute volume reports).
+func hasRowCount(tag pgconn.CommandTag) bool {
+	s := tag.String()
+	for _, verb := range [...]string{"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "COPY", "FETCH", "MOVE"} {
+		if strings.HasPrefix(s, verb) {
+			return true
+		}
+	}
+	return false
 }

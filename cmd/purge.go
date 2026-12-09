@@ -9,7 +9,8 @@ import (
 
 var purgeOlderThan string
 
-const purgeSQL = `DELETE FROM query_execution_log WHERE started_at < now() - $1::interval`
+// gost_purge rejects non-positive intervals, so "--older-than 0d" cannot wipe the table.
+const purgeSQL = `SELECT gost_purge($1::text::interval)`
 
 var purgeCmd = &cobra.Command{
 	Use:   "purge",
@@ -26,11 +27,11 @@ var purgeCmd = &cobra.Command{
 		}
 		defer pool.Close()
 
-		tag, err := pool.Exec(ctx, purgeSQL, purgeOlderThan)
-		if err != nil {
+		var n int64
+		if err := pool.QueryRow(ctx, purgeSQL, purgeOlderThan).Scan(&n); err != nil {
 			return err
 		}
-		fmt.Printf("deleted %d rows\n", tag.RowsAffected())
+		fmt.Fprintf(cmd.OutOrStdout(), "deleted %d rows\n", n)
 		return nil
 	},
 }

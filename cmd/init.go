@@ -23,10 +23,21 @@ var initCmd = &cobra.Command{
 		}
 		defer pool.Close()
 
-		if _, err := pool.Exec(ctx, schema.SQL); err != nil {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+		if _, err := tx.Exec(ctx, schema.SQL); err != nil {
 			return fmt.Errorf("apply schema: %w", err)
 		}
-		fmt.Println("✓ schema applied: query_execution_log")
+		if _, err := tx.Exec(ctx, schema.FunctionsSQL); err != nil {
+			return fmt.Errorf("apply functions: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		fmt.Println("✓ schema applied: query_execution_log, gost_* report functions")
 
 		if _, extErr := pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"); extErr != nil {
 			fmt.Printf("warning: query logging is ready, but pg_stat_statements could not be enabled: %v\n", extErr)

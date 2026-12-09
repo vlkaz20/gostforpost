@@ -4,7 +4,11 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -12,8 +16,13 @@ import (
 	"golang.org/x/term"
 )
 
-// Load returns a DSN. Precedence: DATABASE_URL, PG* env vars, interactive prompt
-// for missing pieces. Nothing is written to disk.
+// One reader for the whole process: a new bufio.Reader per prompt would swallow
+// buffered input (several piped lines) and lose it for the next prompt.
+var stdin = bufio.NewReader(os.Stdin)
+
+// Load returns a connection string. Precedence: DATABASE_URL, then PG* env
+// vars, then interactive prompts for whatever is missing. Nothing is written
+// to disk.
 func Load(ctx context.Context) (string, error) {
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		return dsn, nil
@@ -24,51 +33,89 @@ func Load(ctx context.Context) (string, error) {
 	host := os.Getenv("PGHOST")
 	port := os.Getenv("PGPORT")
 	db := os.Getenv("PGDATABASE")
+	sslmode := os.Getenv("PGSSLMODE")
 
 	if host == "" {
-		host = prompt("host", "localhost")
+		host = prompt(stdin, os.Stderr, "host", "localhost")
 	}
 	if port == "" {
-		port = prompt("port", "5432")
+		port = prompt(stdin, os.Stderr, "port", "5432")
 	}
 	if db == "" {
-		db = prompt("database", "")
+		db = prompt(stdin, os.Stderr, "database", "")
 		if db == "" {
 			return "", fmt.Errorf("database name is required")
 		}
 	}
 	if user == "" {
-		user = prompt("user", "postgres")
+		user = prompt(stdin, os.Stderr, "user", "postgres")
 	}
-	if pass == "" {
+	if pass == "" && canPromptPassword() {
 		pass = promptPassword("password")
 	}
-
-	kv := []string{
-		"user=" + user,
-		"host=" + host,
-		"port=" + port,
-		"dbname=" + db,
-		"sslmode=prefer",
+	if sslmode == "" {
+		sslmode = "prefer"
 	}
-	if pass != "" {
-		kv = append(kv, "password="+pass)
-	}
-	return strings.Join(kv, " "), nil
+	return buildURL(host, port, db, user, pass, sslmode), nil
 }
 
-func prompt(label, def string) string {
-	if def != "" {
-		fmt.Fprintf(os.Stderr, "%s [%s]: ", label, def)
+// buildURL assembles a postgres:// URL. Building it with net/url escapes
+// passwords containing spaces, quotes, '@' or '%', which a key=value string
+// would not survive.
+func buildURL(host, port, db, user, pass, sslmode string) string {
+	u := url.URL{Scheme: "postgres", Path: "/" + db}
+	q := url.Values{}
+	if strings.HasPrefix(host, "/") { // unix socket directory
+		q.Set("host", host)
+		q.Set("port", port)
 	} else {
-		fmt.Fprintf(os.Stderr, "%s: ", label)
+		u.Host = net.JoinHostPort(host, port)
 	}
-	s, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	if pass != "" {
+		u.User = url.UserPassword(user, pass)
+	} else {
+		u.User = url.User(user)
+	}
+	q.Set("sslmode", sslmode)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func prompt(r *bufio.Reader, w io.Writer, label, def string) string {
+	if def != "" {
+		fmt.Fprintf(w, "%s [%s]: ", label, def)
+	} else {
+		fmt.Fprintf(w, "%s: ", label)
+	}
+	s, _ := r.ReadString('\n') // on EOF s holds whatever was read; empty means default
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return def
 	}
 	return s
+}
+
+// canPromptPassword is true on an interactive terminal when libpq-style
+// password files would not already supply one.
+func canPromptPassword() bool {
+	return term.IsTerminal(int(os.Stdin.Fd())) && !pgpassExists()
+}
+
+func pgpassExists() bool {
+	if f := os.Getenv("PGPASSFILE"); f != "" {
+		_, err := os.Stat(f)
+		return err == nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	for _, name := range []string{".pgpass", filepath.Join("postgresql", "pgpass.conf")} {
+		if _, err := os.Stat(filepath.Join(home, name)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func promptPassword(label string) string {
@@ -82,10 +129,18 @@ func promptPassword(label string) string {
 }
 
 // Open creates a pool, optionally attaching a tracer to every connection.
+// Connections without an explicit application_name are labelled "gst" so the
+// CLI's own activity is distinguishable in reports.
 func Open(ctx context.Context, dsn string, tracer pgx.QueryTracer) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	if cfg.ConnConfig.RuntimeParams["application_name"] == "" {
+		cfg.ConnConfig.RuntimeParams["application_name"] = "gst"
 	}
 	if tracer != nil {
 		cfg.ConnConfig.Tracer = tracer

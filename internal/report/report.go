@@ -1,9 +1,11 @@
 package report
 
 import (
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"text/tabwriter"
 	"time"
 
@@ -19,13 +21,13 @@ const (
 )
 
 func Print(w io.Writer, format Format, headers []string, rows [][]string) error {
-	if len(rows) == 0 {
-		fmt.Fprintln(w, "(no rows)")
-	}
 	switch format {
 	case FormatJSON:
 		return printJSON(w, headers, rows)
 	default:
+		if len(rows) == 0 {
+			fmt.Fprintln(w, "(no rows)")
+		}
 		return printTable(w, headers, rows)
 	}
 }
@@ -92,6 +94,11 @@ func RowsToTable(rows pgx.Rows) (headers []string, data [][]string, tag pgconn.C
 	return
 }
 
+// FormatValue turns a value returned by pgx.Rows.Values into display text.
+// numeric arrives as pgtype.Numeric (a struct), so types that implement
+// driver.Valuer are rendered through Value() instead of fmt.Sprint.
+func FormatValue(v any) string { return formatValue(v) }
+
 func formatValue(v any) string {
 	if v == nil {
 		return ""
@@ -101,6 +108,16 @@ func formatValue(v any) string {
 		return x.Format(time.RFC3339Nano)
 	case []byte:
 		return string(x)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(x), 'f', -1, 32)
+	case driver.Valuer:
+		dv, err := x.Value()
+		if err != nil || dv == nil {
+			return ""
+		}
+		return formatValue(dv)
 	default:
 		return fmt.Sprint(v)
 	}

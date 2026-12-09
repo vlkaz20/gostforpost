@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -42,6 +43,9 @@ var execCmd = &cobra.Command{
 		}
 
 		store := gost.NewStore(poolB)
+		// Registered before poolA's Close: runs after the traced pool is closed
+		// and before poolB goes away, so queued records are flushed in between.
+		defer flushStore(store)
 		tracer := gost.NewTracer(store, gost.TracerOptionsFromEnv())
 
 		// Pool A — with tracer.
@@ -73,3 +77,17 @@ var execCmd = &cobra.Command{
 }
 
 func init() { rootCmd.AddCommand(execCmd) }
+
+// flushStore waits (briefly) until the background writer has stored everything
+// queued by the tracer; without it a short-lived CLI would exit with records
+// still in memory.
+func flushStore(store *gost.Store) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := store.Close(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: query log was not fully written:", err)
+	}
+	if n := store.Dropped(); n > 0 {
+		fmt.Fprintf(os.Stderr, "warning: %d log records dropped (queue full)\n", n)
+	}
+}
