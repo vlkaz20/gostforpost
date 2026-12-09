@@ -10,7 +10,7 @@ func TestShouldLog(t *testing.T) {
 		dur    float64
 		want   bool
 	}{
-		{"fast ok", StatusOK, 10, false},
+		{"fast ok is logged", StatusOK, 10, true},
 		{"slow ok", StatusOK, 200, true},
 		{"exactly threshold", StatusOK, 100, true},
 		{"fast error", StatusError, 5, true},
@@ -25,7 +25,7 @@ func TestShouldLog(t *testing.T) {
 	}
 
 	off := &Tracer{slowMs: 100, logErrors: false}
-	if off.shouldLog(StatusError, 5) {
-		t.Error("errors must not be logged when LogErrors=false and duration is low")
+	if !off.shouldLog(StatusError, 5) {
+		t.Error("all queries, including fast errors, must be logged")
 	}
 }

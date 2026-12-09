@@ -3,6 +3,7 @@ package gost
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"strconv"
 	"time"
@@ -57,10 +58,9 @@ func NewTracer(store *Store, opts TracerOptions) *Tracer {
 }
 
 func (t *Tracer) shouldLog(status string, durationMs float64) bool {
-	if status == StatusError && t.logErrors {
-		return true
-	}
-	return durationMs >= t.slowMs
+	// GoST records every completed query. SlowMs and LogErrors are kept in
+	// TracerOptions for source compatibility with earlier releases.
+	return true
 }
 
 func (t *Tracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
@@ -118,7 +118,11 @@ func (t *Tracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, d pgx.TraceQ
 	// log on a fresh context so the record survives.
 	bg, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = t.store.Insert(bg, rec)
+	if err := t.store.Insert(bg, rec); err != nil {
+		// Never hide a failed log write: the application query has already
+		// completed, so report the logging failure without changing its result.
+		log.Printf("gost: failed to write query log: %v", err)
+	}
 }
 
 func truncate(s string, n int) string {

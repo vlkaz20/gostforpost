@@ -28,13 +28,17 @@ var initCmd = &cobra.Command{
 		}
 		fmt.Println("✓ schema applied: query_execution_log")
 
-		_, _ = pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+		if _, extErr := pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"); extErr != nil {
+			fmt.Printf("warning: query logging is ready, but pg_stat_statements could not be enabled: %v\n", extErr)
+			fmt.Println("         To enable it, add pg_stat_statements to shared_preload_libraries and restart PostgreSQL.")
+			return nil
+		}
 
 		var n int
-		err = pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_statements").Scan(&n)
-		if err != nil {
-			return fmt.Errorf("pg_stat_statements unavailable: %w\n"+
-				"  add 'pg_stat_statements' to shared_preload_libraries and restart PostgreSQL", err)
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_statements").Scan(&n); err != nil {
+			fmt.Printf("warning: query logging is ready, but pg_stat_statements is unavailable: %v\n", err)
+			fmt.Println("         To enable it, add pg_stat_statements to shared_preload_libraries and restart PostgreSQL.")
+			return nil
 		}
 		fmt.Printf("✓ pg_stat_statements available (%d rows)\n", n)
 		return nil

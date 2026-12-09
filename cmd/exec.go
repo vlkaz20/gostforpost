@@ -7,14 +7,14 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/vlkaz20/gostforpost/gost"
 	"github.com/vlkaz20/gostforpost/internal/config"
-	"github.com/vlkaz20/gostforpost/internal/gost"
 	"github.com/vlkaz20/gostforpost/internal/report"
 )
 
 var execCmd = &cobra.Command{
 	Use:   "exec <SQL>",
-	Short: "Execute SQL through a traced pool (writes slow/error rows to the log)",
+	Short: "Execute SQL through a traced pool (writes every query execution to the log)",
 	Args:  cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
