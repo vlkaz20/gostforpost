@@ -1,0 +1,44 @@
+package cmd
+
+import (
+	"fmt"
+
+	"github.com/spf13/cobra"
+	"github.com/vlkaz20/gostforpost/internal/config"
+	"github.com/vlkaz20/gostforpost/internal/schema"
+)
+
+var initCmd = &cobra.Command{
+	Use:   "init",
+	Short: "Create query_execution_log and verify pg_stat_statements",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		ctx := cmd.Context()
+		dsn, err := resolveDSN(ctx)
+		if err != nil {
+			return err
+		}
+		pool, err := config.Open(ctx, dsn, nil)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+
+		if _, err := pool.Exec(ctx, schema.SQL); err != nil {
+			return fmt.Errorf("apply schema: %w", err)
+		}
+		fmt.Println("✓ schema applied: query_execution_log")
+
+		_, _ = pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+
+		var n int
+		err = pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_statements").Scan(&n)
+		if err != nil {
+			return fmt.Errorf("pg_stat_statements unavailable: %w\n"+
+				"  add 'pg_stat_statements' to shared_preload_libraries and restart PostgreSQL", err)
+		}
+		fmt.Printf("✓ pg_stat_statements available (%d rows)\n", n)
+		return nil
+	},
+}
+
+func init() { rootCmd.AddCommand(initCmd) }
