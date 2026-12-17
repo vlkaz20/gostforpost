@@ -26,7 +26,9 @@ VALUES ($1, $2, NULLIF($3::text, ''), NULLIF($4::text, ''), NULLIF($5::integer, 
         $6, $7, $8, $9, NULLIF($10::text, ''), NULLIF($11::text, ''))
 `
 
-type batchSender interface {
+// BatchSender is what Store needs from a database handle. *pgxpool.Pool,
+// *pgx.Conn and pgx.Tx all satisfy it.
+type BatchSender interface {
 	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }
 
@@ -48,7 +50,8 @@ type StoreOptions struct {
 // The pool passed to NewStore must NOT have the tracer attached, otherwise
 // inserts would be traced and logged themselves.
 type Store struct {
-	db      batchSender
+	db      BatchSender
+	ownPool *pgxpool.Pool // closed by Close; set only by Attach
 	ch      chan Record
 	done    chan struct{}
 	onError func(error)
@@ -58,15 +61,17 @@ type Store struct {
 	closed bool
 }
 
-func NewStore(pool *pgxpool.Pool) *Store {
-	return NewStoreWithOptions(pool, StoreOptions{})
+// NewStore starts a background writer on db (normally a *pgxpool.Pool without
+// the tracer attached).
+func NewStore(db BatchSender) *Store {
+	return NewStoreWithOptions(db, StoreOptions{})
 }
 
-func NewStoreWithOptions(pool *pgxpool.Pool, opts StoreOptions) *Store {
-	return newStore(pool, opts)
+func NewStoreWithOptions(db BatchSender, opts StoreOptions) *Store {
+	return newStore(db, opts)
 }
 
-func newStore(db batchSender, opts StoreOptions) *Store {
+func newStore(db BatchSender, opts StoreOptions) *Store {
 	if opts.QueueSize <= 0 {
 		opts.QueueSize = defaultQueueSize
 	}
@@ -115,6 +120,9 @@ func (s *Store) Close(ctx context.Context) error {
 
 	select {
 	case <-s.done:
+		if s.ownPool != nil {
+			s.ownPool.Close()
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
